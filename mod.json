@@ -8,5 +8,20 @@
 	"version": "v1.0.0",
 	"developer": "Jaxon",
 	"description": "Records a clean 0-100% practice run and replays it as a ghost guide. Using the guide forces safe mode.",
-	"tags": ["gameplay", "utility"]
+	"tags": ["gameplay", "utility"],
+	"settings": {
+		"keybind-enabled": {
+			"type": "bool",
+			"name": "Enable IV keybind",
+			"description": "Press the key below during a level to turn IV on or off.",
+			"default": true
+		},
+		"toggle-key": {
+			"type": "string",
+			"name": "IV toggle key",
+			"description": "The letter key that toggles IV during a level.",
+			"default": "I",
+			"one-of": ["A","B","C","D","E","F","G","H","I","J","K","L","M","N","O","P","Q","R","S","T","U","V","W","X","Y","Z"]
+		}
+	}
 }
