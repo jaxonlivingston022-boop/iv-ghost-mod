@@ -1,0 +1,237 @@
+#include <Geode/Geode.hpp>
+#include <Geode/modify/PlayLayer.hpp>
+#include <Geode/modify/PauseLayer.hpp>
+#include <fstream>
+#include <algorithm>
+#include <unordered_map>
+
+using namespace geode::prelude;
+
+struct GFrame { float x, y, rot; };
+
+// ---- shared state ----
+static std::vector<GFrame> g_frames;                    // run being recorded (pruned on checkpoint load)
+static std::vector<GFrame> g_ghost;                     // saved run used as guide
+static std::unordered_map<CheckpointObject*, size_t> g_cpFrames;
+static bool g_armed = false;       // current recording began at the start of the level
+static bool g_ivOn = false;        // IV toggle
+static bool g_forced = false;      // we forced safe state
+static bool g_prevTest = false;
+static Ref<SimplePlayer> g_ghostNode;
+static int g_tick = 0;
+
+static const ccColor3B RED = {255, 60, 60};
+static const ccColor3B GREEN = {60, 255, 60};
+
+static std::filesystem::path ghostPath(int id) {
+    return Mod::get()->getSaveDir() / fmt::format("ghost_{}.bin", id);
+}
+
+static bool ghostExists(int id) {
+    std::error_code ec;
+    return std::filesystem::exists(ghostPath(id), ec) && std::filesystem::file_size(ghostPath(id), ec) > 0;
+}
+
+static void saveGhost(int id) {
+    std::ofstream f(ghostPath(id), std::ios::binary | std::ios::trunc);
+    if (!f) return;
+    uint32_t n = static_cast<uint32_t>(g_frames.size());
+    f.write(reinterpret_cast<char const*>(&n), sizeof(n));
+    f.write(reinterpret_cast<char const*>(g_frames.data()), n * sizeof(GFrame));
+}
+
+static bool loadGhost(int id) {
+    g_ghost.clear();
+    std::ifstream f(ghostPath(id), std::ios::binary);
+    if (!f) return false;
+    uint32_t n = 0;
+    f.read(reinterpret_cast<char*>(&n), sizeof(n));
+    if (!f || n == 0 || n > 50'000'000) return false;
+    g_ghost.resize(n);
+    f.read(reinterpret_cast<char*>(g_ghost.data()), n * sizeof(GFrame));
+    if (!f) { g_ghost.clear(); return false; }
+    return true;
+}
+
+// ---- cheat indicator coloring ----
+// Colors any node whose ID mentions "cheat" (cheat indicator mods) plus its children.
+static void tint(CCNode* n, ccColor3B c) {
+    if (auto rgb = typeinfo_cast<CCRGBAProtocol*>(n)) rgb->setColor(c);
+    if (auto kids = n->getChildren()) {
+        for (auto* k : CCArrayExt<CCNode*>(kids)) tint(k, c);
+    }
+}
+
+static void colorIndicators(CCNode* root, ccColor3B c) {
+    auto id = root->getID();
+    std::transform(id.begin(), id.end(), id.begin(), [](unsigned char ch) { return std::tolower(ch); });
+    if (id.find("cheat") != std::string::npos) {
+        tint(root, c);
+        return;
+    }
+    if (auto kids = root->getChildren()) {
+        for (auto* k : CCArrayExt<CCNode*>(kids)) colorIndicators(k, c);
+    }
+}
+
+static void enableSafeState(PlayLayer* pl) {
+    if (!g_forced) {
+        g_prevTest = pl->m_isTestMode;
+        g_forced = true;
+    }
+    pl->m_isTestMode = true; // blocks progress/completion saving (safe mode)
+    colorIndicators(pl, RED);
+    colorIndicators(CCDirector::get()->getRunningScene(), RED);
+}
+
+static void clearSafeState(PlayLayer* pl) {
+    if (!g_forced) return;
+    pl->m_isTestMode = g_prevTest;
+    g_forced = false;
+    colorIndicators(pl, GREEN);
+    colorIndicators(CCDirector::get()->getRunningScene(), GREEN);
+}
+
+static void removeGhostNode() {
+    if (g_ghostNode) {
+        g_ghostNode->removeFromParent();
+        g_ghostNode = nullptr;
+    }
+}
+
+class $modify(IVPlayLayer, PlayLayer) {
+    void resetLevel() {
+        PlayLayer::resetLevel();
+        removeGhostNode();
+
+        if (!m_checkpointArray || m_checkpointArray->count() == 0) {
+            g_frames.clear();
+            g_cpFrames.clear();
+            g_armed = true;
+        }
+        // IV turned off -> restore safe state and green indicator on reset
+        if (!g_ivOn) clearSafeState(this);
+        else enableSafeState(this);
+    }
+
+    void storeCheckpoint(CheckpointObject* cp) {
+        PlayLayer::storeCheckpoint(cp);
+        if (cp) g_cpFrames[cp] = g_frames.size();
+    }
+
+    void loadFromCheckpoint(CheckpointObject* cp) {
+        PlayLayer::loadFromCheckpoint(cp);
+        // prune failed segment: drop everything recorded after this checkpoint
+        auto it = g_cpFrames.find(cp);
+        if (it != g_cpFrames.end() && it->second < g_frames.size()) {
+            g_frames.erase(g_frames.begin() + it->second, g_frames.end());
+        }
+    }
+
+    void postUpdate(float dt) {
+        PlayLayer::postUpdate(dt);
+        if (!m_player1) return;
+
+        float percent = this->getCurrentPercent();
+
+        // ---- record (practice only, never while IV is on) ----
+        if (m_isPracticeMode && !g_ivOn && !m_player1->m_isDead && g_armed) {
+            if (g_frames.empty() && percent > 1.f) {
+                g_armed = false; // started mid-level, can't be a 0-100% run
+            } else {
+                auto p = m_player1->getPosition();
+                g_frames.push_back({p.x, p.y, m_player1->getRotation()});
+            }
+        }
+
+        // ---- ghost guide ----
+        if (g_ivOn) {
+            if (++g_tick % 30 == 0) colorIndicators(this, RED); // keep indicator red if another mod recolors it
+            if (!g_ghost.empty() && m_objectLayer) {
+                if (!g_ghostNode) {
+                    g_ghostNode = SimplePlayer::create(1);
+                    g_ghostNode->setOpacity(110);
+                    g_ghostNode->setZOrder(1000);
+                    m_objectLayer->addChild(g_ghostNode);
+                }
+                float lookahead = 120.f;
+                float target = m_player1->getPositionX() + lookahead;
+                auto it = std::lower_bound(g_ghost.begin(), g_ghost.end(), target,
+                    [](GFrame const& f, float x) { return f.x < x; });
+                if (it == g_ghost.end()) --it;
+                g_ghostNode->setPosition({it->x, it->y});
+                g_ghostNode->setRotation(it->rot);
+            }
+        }
+    }
+
+    void levelComplete() {
+        if (m_isPracticeMode && !g_ivOn && g_armed && !g_frames.empty()) {
+            // g_frames is already pruned of failed segments -> clean stitched 0-100% run
+            saveGhost(m_level->m_levelID.value());
+        }
+        PlayLayer::levelComplete();
+    }
+};
+
+class $modify(IVPauseLayer, PauseLayer) {
+    void customSetup() {
+        PauseLayer::customSetup();
+        auto pl = PlayLayer::get();
+        if (!pl) return;
+
+        int id = pl->m_level->m_levelID.value();
+        bool unlocked = ghostExists(id);
+
+        auto spr = ButtonSprite::create(g_ivOn ? "IV: ON" : "IV", 70, true, "bigFont.fnt", "GJ_button_01.png", 30.f, .6f);
+        if (!unlocked) spr->setColor({120, 120, 120});
+        auto btn = CCMenuItemSpriteExtra::create(spr, this, menu_selector(IVPauseLayer::onIV));
+        btn->setID("iv-toggle-button"_spr);
+
+        CCNode* menu = this->getChildByID("right-button-menu");
+        if (menu) {
+            menu->addChild(btn);
+            menu->updateLayout();
+        } else {
+            auto m = CCMenu::create();
+            m->setID("iv-menu"_spr);
+            auto win = CCDirector::get()->getWinSize();
+            m->setPosition({win.width - 50.f, 50.f});
+            m->addChild(btn);
+            btn->setPosition({0, 0});
+            this->addChild(m);
+        }
+    }
+
+    void onIV(CCObject* sender) {
+        auto pl = PlayLayer::get();
+        if (!pl) return;
+        int id = pl->m_level->m_levelID.value();
+
+        if (!ghostExists(id)) {
+            FLAlertLayer::create(
+                "IV Locked",
+                "Complete a <cg>0-100%</c> run in <cy>Practice Mode</c> first. "
+                "It will be saved automatically and unlock IV for this level.",
+                "OK"
+            )->show();
+            return;
+        }
+
+        g_ivOn = !g_ivOn;
+        auto btn = static_cast<CCMenuItemSpriteExtra*>(sender);
+        if (auto spr = typeinfo_cast<ButtonSprite*>(btn->getNormalImage())) {
+            spr->setString(g_ivOn ? "IV: ON" : "IV");
+        }
+
+        if (g_ivOn) {
+            if (g_ghost.empty() && !loadGhost(id)) {
+                g_ivOn = false;
+                FLAlertLayer::create("IV", "Couldn't load the saved ghost for this level.", "OK")->show();
+                return;
+            }
+            enableSafeState(pl);   // safe mode + red indicator immediately
+        }
+        // turning OFF: safe state / green indicator are restored on the next resetLevel
+    }
+};

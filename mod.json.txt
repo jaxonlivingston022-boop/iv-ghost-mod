@@ -1,0 +1,13 @@
+{
+	"geode": "4.6.0",
+	"gd": {
+		"win": "2.2074",
+		"mac": "2.2074"
+	},
+	"id": "jaxon.iv_ghost_guide",
+	"name": "IV Ghost Guide",
+	"version": "v1.0.0",
+	"developer": "Jaxon",
+	"description": "Records a clean 0-100% practice run and replays it as a ghost guide. Using the guide forces safe mode.",
+	"tags": ["gameplay", "utility"]
+}
