@@ -13,7 +13,7 @@ jobs:
         id: build
         uses: geode-sdk/build-geode-mod@main
         with:
-          sdk: v5.0.0
+          sdk: v5.9.0
           target: Win64
       - uses: actions/upload-artifact@v4
         with:
