@@ -1,7 +1,6 @@
 #include <Geode/Geode.hpp>
 #include <Geode/modify/PlayLayer.hpp>
 #include <Geode/modify/PauseLayer.hpp>
-#include <Geode/modify/UILayer.hpp>
 #include <fstream>
 #include <algorithm>
 #include <unordered_map>
@@ -18,6 +17,7 @@ static bool g_armed = false;       // current recording began at the start of th
 static bool g_ivOn = false;        // IV toggle
 static bool g_forced = false;      // we forced safe state
 static bool g_prevTest = false;
+static bool g_keyHeld = false;
 static Ref<SimplePlayer> g_ghostNode;
 static int g_tick = 0;
 
@@ -28,12 +28,17 @@ static std::filesystem::path ghostPath(int id) {
     return Mod::get()->getSaveDir() / fmt::format("ghost_{}.bin", id);
 }
 
-static void saveGhost(int id) {
+static bool ghostExists(int id) {
+    std::error_code ec;
+    return std::filesystem::exists(ghostPath(id), ec) && std::filesystem::file_size(ghostPath(id), ec) > 0;
+}
+
+static void saveGhost(int id, std::vector<GFrame> const& frames) {
     std::ofstream f(ghostPath(id), std::ios::binary | std::ios::trunc);
     if (!f) return;
-    uint32_t n = static_cast<uint32_t>(g_frames.size());
+    uint32_t n = static_cast<uint32_t>(frames.size());
     f.write(reinterpret_cast<char const*>(&n), sizeof(n));
-    f.write(reinterpret_cast<char const*>(g_frames.data()), n * sizeof(GFrame));
+    f.write(reinterpret_cast<char const*>(frames.data()), n * sizeof(GFrame));
 }
 
 static bool loadGhost(int id) {
@@ -112,10 +117,17 @@ static void toggleIV(PlayLayer* pl) {
     }
 }
 
-static enumKeyCodes ivKey() {
+// Keybind (Windows): checks the chosen letter key directly every frame while playing.
+static void pollKey(PlayLayer* pl) {
+#ifdef GEODE_IS_WINDOWS
+    if (!Mod::get()->getSettingValue<bool>("keybind-enabled")) return;
+    if (!GetFocus()) { g_keyHeld = false; return; } // game window not focused
     auto s = Mod::get()->getSettingValue<std::string>("toggle-key");
-    if (s.size() == 1 && s[0] >= 'A' && s[0] <= 'Z') return static_cast<enumKeyCodes>(s[0]);
-    return KEY_I;
+    if (s.size() != 1 || s[0] < 'A' || s[0] > 'Z') return;
+    bool down = (GetAsyncKeyState(static_cast<int>(s[0])) & 0x8000) != 0;
+    if (down && !g_keyHeld) toggleIV(pl);
+    g_keyHeld = down;
+#endif
 }
 
 class $modify(IVPlayLayer, PlayLayer) {
@@ -151,6 +163,8 @@ class $modify(IVPlayLayer, PlayLayer) {
         PlayLayer::postUpdate(dt);
         if (!m_player1) return;
 
+        pollKey(this);
+
         float percent = this->getCurrentPercent();
 
         // ---- record (practice only, never while IV is on) ----
@@ -169,7 +183,7 @@ class $modify(IVPlayLayer, PlayLayer) {
             if (!g_ghost.empty() && m_objectLayer) {
                 if (!g_ghostNode) {
                     g_ghostNode = SimplePlayer::create(1);
-                    g_ghostNode->setOpacity(110);
+                    g_ghostNode->setOpacity(191); // 75% visible
                     g_ghostNode->setZOrder(1000);
                     m_objectLayer->addChild(g_ghostNode);
                 }
@@ -185,50 +199,91 @@ class $modify(IVPlayLayer, PlayLayer) {
     }
 
     void levelComplete() {
-        if (m_isPracticeMode && !g_ivOn && g_armed && !g_frames.empty()) {
-            // g_frames is already pruned of failed segments -> clean stitched 0-100% run
-            saveGhost(m_level->m_levelID.value());
-        }
-        PlayLayer::levelComplete();
-    }
-};
+        bool clean = m_isPracticeMode && !g_ivOn && g_armed && !g_frames.empty();
+        int id = m_level->m_levelID.value();
+        auto frames = g_frames; // already pruned of failed segments -> clean stitched 0-100% run
 
-// Keybind: press the chosen key while playing to toggle IV.
-class $modify(IVUILayer, UILayer) {
-    void handleKeypress(enumKeyCodes key, bool down) {
-        UILayer::handleKeypress(key, down);
-        if (!down) return;
-        if (!Mod::get()->getSettingValue<bool>("keybind-enabled")) return;
-        if (key != ivKey()) return;
-        if (auto pl = PlayLayer::get()) toggleIV(pl);
+        PlayLayer::levelComplete();
+
+        if (clean) {
+            bool had = ghostExists(id);
+            createQuickPopup(
+                "IV Ghost",
+                had ? "You already have a saved run for this level. <cy>Replace</c> it with this one?"
+                    : "Save this 0-100% run as your <cg>IV ghost</c>?",
+                had ? "Keep old" : "No",
+                had ? "Replace" : "Save",
+                [id, frames](FLAlertLayer*, bool btn2) {
+                    if (btn2) {
+                        saveGhost(id, frames);
+                        Notification::create("IV run saved", NotificationIcon::Success)->show();
+                    }
+                }
+            );
+        }
     }
 };
 
 class $modify(IVPauseLayer, PauseLayer) {
+    struct Fields {
+        CCLayerColor* bg = nullptr;
+        CCLabelBMFont* label = nullptr;
+    };
+
+    void refreshIVButton() {
+        if (!m_fields->bg || !m_fields->label) return;
+        m_fields->bg->setColor(g_ivOn ? GREEN : RED);
+        m_fields->label->setString(g_ivOn ? "IV: ON" : "IV");
+    }
+
     void customSetup() {
         PauseLayer::customSetup();
         if (!PlayLayer::get()) return;
 
-        auto spr = ButtonSprite::create(g_ivOn ? "IV: ON" : "IV", 70, true, "bigFont.fnt", "GJ_button_01.png", 30.f, .6f);
-        auto btn = CCMenuItemSpriteExtra::create(spr, this, menu_selector(IVPauseLayer::onIV));
+        constexpr float W = 80.f;
+        constexpr float H = 30.f;
+
+        // button visual: solid red/green rectangle with a label
+        auto node = CCNode::create();
+        node->setContentSize({W, H});
+        auto bg = CCLayerColor::create({255, 255, 255, 255}, W, H);
+        bg->setPosition({0.f, 0.f});
+        node->addChild(bg);
+        auto label = CCLabelBMFont::create("IV", "bigFont.fnt");
+        label->setScale(.55f);
+        label->setPosition({W / 2, H / 2});
+        node->addChild(label);
+        m_fields->bg = bg;
+        m_fields->label = label;
+
+        auto btn = CCMenuItemSpriteExtra::create(node, this, menu_selector(IVPauseLayer::onIV));
         btn->setID("iv-toggle-button"_spr);
 
+        // place it just right of the Practice / Normal Mode button, else top-left corner
         auto win = CCDirector::get()->getWinSize();
+        CCPoint pos = {70.f, win.height - 35.f};
+        CCNode* prac = this->getChildByIDRecursive("practice-button");
+        if (!prac) prac = this->getChildByIDRecursive("normal-mode-button");
+        if (prac && prac->getParent()) {
+            auto world = prac->getParent()->convertToWorldSpace(prac->getPosition());
+            auto local = this->convertToNodeSpace(world);
+            pos = {local.x + prac->getScaledContentSize().width / 2 + 8.f + W / 2, local.y};
+        }
+
         auto menu = CCMenu::create();
         menu->setID("iv-menu"_spr);
         menu->setPosition({0.f, 0.f});
-        btn->setPosition({70.f, win.height - 35.f});
+        btn->setPosition(pos);
         menu->addChild(btn);
         this->addChild(menu, 100);
+
+        refreshIVButton();
     }
 
-    void onIV(CCObject* sender) {
+    void onIV(CCObject*) {
         auto pl = PlayLayer::get();
         if (!pl) return;
         toggleIV(pl);
-        auto btn = static_cast<CCMenuItemSpriteExtra*>(sender);
-        if (auto spr = typeinfo_cast<ButtonSprite*>(btn->getNormalImage())) {
-            spr->setString(g_ivOn ? "IV: ON" : "IV");
-        }
+        refreshIVButton();
     }
 };
