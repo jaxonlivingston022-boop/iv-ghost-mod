@@ -1,6 +1,7 @@
 #include <Geode/Geode.hpp>
 #include <Geode/modify/PlayLayer.hpp>
 #include <Geode/modify/PauseLayer.hpp>
+#include <Geode/modify/UILayer.hpp>
 #include <fstream>
 #include <algorithm>
 #include <unordered_map>
@@ -27,11 +28,6 @@ static std::filesystem::path ghostPath(int id) {
     return Mod::get()->getSaveDir() / fmt::format("ghost_{}.bin", id);
 }
 
-static bool ghostExists(int id) {
-    std::error_code ec;
-    return std::filesystem::exists(ghostPath(id), ec) && std::filesystem::file_size(ghostPath(id), ec) > 0;
-}
-
 static void saveGhost(int id) {
     std::ofstream f(ghostPath(id), std::ios::binary | std::ios::trunc);
     if (!f) return;
@@ -54,7 +50,6 @@ static bool loadGhost(int id) {
 }
 
 // ---- cheat indicator coloring ----
-// Colors any node whose ID mentions "cheat" (cheat indicator mods) plus its children.
 static void tint(CCNode* n, ccColor3B c) {
     if (auto rgb = typeinfo_cast<CCRGBAProtocol*>(n)) rgb->setColor(c);
     if (auto kids = n->getChildren()) {
@@ -97,6 +92,30 @@ static void removeGhostNode() {
         g_ghostNode->removeFromParent();
         g_ghostNode = nullptr;
     }
+}
+
+// One toggle used by both the pause button and the keybind.
+static void toggleIV(PlayLayer* pl) {
+    int id = pl->m_level->m_levelID.value();
+    g_ivOn = !g_ivOn;
+
+    if (g_ivOn) {
+        bool hasGhost = loadGhost(id); // clears the old ghost if this level has none
+        enableSafeState(pl);           // safe mode + red indicator immediately
+        Notification::create(
+            hasGhost ? "IV: ON" : "IV: ON (no saved run yet: finish a 0-100% Practice run for the ghost)",
+            NotificationIcon::Info
+        )->show();
+    } else {
+        // safe state and green indicator are restored on the next resetLevel
+        Notification::create("IV: OFF", NotificationIcon::Info)->show();
+    }
+}
+
+static enumKeyCodes ivKey() {
+    auto s = Mod::get()->getSettingValue<std::string>("toggle-key");
+    if (s.size() == 1 && s[0] >= 'A' && s[0] <= 'Z') return static_cast<enumKeyCodes>(s[0]);
+    return KEY_I;
 }
 
 class $modify(IVPlayLayer, PlayLayer) {
@@ -174,64 +193,42 @@ class $modify(IVPlayLayer, PlayLayer) {
     }
 };
 
+// Keybind: press the chosen key while playing to toggle IV.
+class $modify(IVUILayer, UILayer) {
+    void handleKeypress(enumKeyCodes key, bool down) {
+        UILayer::handleKeypress(key, down);
+        if (!down) return;
+        if (!Mod::get()->getSettingValue<bool>("keybind-enabled")) return;
+        if (key != ivKey()) return;
+        if (auto pl = PlayLayer::get()) toggleIV(pl);
+    }
+};
+
 class $modify(IVPauseLayer, PauseLayer) {
     void customSetup() {
         PauseLayer::customSetup();
-        auto pl = PlayLayer::get();
-        if (!pl) return;
-
-        int id = pl->m_level->m_levelID.value();
-        bool unlocked = ghostExists(id);
+        if (!PlayLayer::get()) return;
 
         auto spr = ButtonSprite::create(g_ivOn ? "IV: ON" : "IV", 70, true, "bigFont.fnt", "GJ_button_01.png", 30.f, .6f);
-        if (!unlocked) spr->setColor({120, 120, 120});
         auto btn = CCMenuItemSpriteExtra::create(spr, this, menu_selector(IVPauseLayer::onIV));
         btn->setID("iv-toggle-button"_spr);
 
-        CCNode* menu = this->getChildByID("right-button-menu");
-        if (menu) {
-            menu->addChild(btn);
-            menu->updateLayout();
-        } else {
-            auto m = CCMenu::create();
-            m->setID("iv-menu"_spr);
-            auto win = CCDirector::get()->getWinSize();
-            m->setPosition({win.width - 50.f, 50.f});
-            m->addChild(btn);
-            btn->setPosition({0, 0});
-            this->addChild(m);
-        }
+        auto win = CCDirector::get()->getWinSize();
+        auto menu = CCMenu::create();
+        menu->setID("iv-menu"_spr);
+        menu->setPosition({0.f, 0.f});
+        btn->setPosition({70.f, win.height - 35.f});
+        menu->addChild(btn);
+        this->addChild(menu, 100);
     }
 
     void onIV(CCObject* sender) {
         auto pl = PlayLayer::get();
         if (!pl) return;
-        int id = pl->m_level->m_levelID.value();
-
-        if (!ghostExists(id)) {
-            FLAlertLayer::create(
-                "IV Locked",
-                "Complete a <cg>0-100%</c> run in <cy>Practice Mode</c> first. "
-                "It will be saved automatically and unlock IV for this level.",
-                "OK"
-            )->show();
-            return;
-        }
-
-        g_ivOn = !g_ivOn;
+        toggleIV(pl);
         auto btn = static_cast<CCMenuItemSpriteExtra*>(sender);
         if (auto spr = typeinfo_cast<ButtonSprite*>(btn->getNormalImage())) {
             spr->setString(g_ivOn ? "IV: ON" : "IV");
         }
-
-        if (g_ivOn) {
-            if (g_ghost.empty() && !loadGhost(id)) {
-                g_ivOn = false;
-                FLAlertLayer::create("IV", "Couldn't load the saved ghost for this level.", "OK")->show();
-                return;
-            }
-            enableSafeState(pl);   // safe mode + red indicator immediately
-        }
-        // turning OFF: safe state / green indicator are restored on the next resetLevel
     }
 };
